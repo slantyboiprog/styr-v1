@@ -1,0 +1,104 @@
+name: Build styr
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            tag: win64
+          - name: macOS
+            os: macos-latest
+            tag: macos-universal
+          - name: Linux
+            os: ubuntu-22.04
+            tag: linux-x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev
+
+      # JUCE is fetched by CMake (FetchContent); cache it so repeat builds are fast
+      - name: Cache JUCE
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: juce-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure
+        shell: bash
+        run: |
+          ARGS=(-B build -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DSTYR_COPY_AFTER_BUILD=OFF
+                "-DFETCHCONTENT_BASE_DIR=$GITHUB_WORKSPACE/deps")
+          if [ "$RUNNER_OS" = "macOS" ]; then ARGS+=("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"); fi
+          cmake "${ARGS[@]}"
+
+      - name: Build
+        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4
+
+      - name: Ad-hoc sign (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          for b in build/Styr_artefacts/${{ env.BUILD_TYPE }}/VST3/styr.vst3 \
+                   build/Styr_artefacts/${{ env.BUILD_TYPE }}/Standalone/styr.app; do
+            codesign --force --deep -s - "$b"
+          done
+
+      - name: Package
+        shell: bash
+        run: |
+          OUT="$GITHUB_WORKSPACE/dist"
+          ART="build/Styr_artefacts/${{ env.BUILD_TYPE }}"
+          mkdir -p "$OUT"
+          ls -R "$ART" | head -40
+          (cd "$ART/VST3"       && cmake -E tar cf "$OUT/styr-vst3-${{ matrix.tag }}.zip" --format=zip -- styr.vst3)
+          (cd "$ART/Standalone" && cmake -E tar cf "$OUT/styr-standalone-${{ matrix.tag }}.zip" --format=zip -- .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: styr-${{ matrix.tag }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
